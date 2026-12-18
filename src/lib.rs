@@ -154,7 +154,11 @@ pub fn get_cache_config(
         };
 
     let kv_layers = config.kv_cache_num_layers().max(1);
-    let dsize = kv_dtype.size_in_bytes();
+    let dsize = if kvcache_dtype.is_fp8_keys() {
+        1
+    } else {
+        kv_dtype.size_in_bytes()
+    };
     let size_in_mb = 1024 * 1024;
     let kv_heads_per_shard = |global_heads: usize| {
         let shards = num_shards.max(1);
@@ -810,5 +814,45 @@ mod tests {
         assert_eq!(plan.active_slot_limit, 30);
         assert_eq!(plan.prefix_slot_capacity, 30);
         assert_eq!(plan.budget_bytes, 600);
+    }
+
+    #[test]
+    fn test_calculate_cache_config_turbo8_vs_auto_head_dim_128() {
+        use crate::openai::models::{Config, KvCacheDtype};
+
+        let mut config = Config::default();
+        config.num_hidden_layers = 1;
+        config.num_attention_heads = 1;
+        config.num_key_value_heads = Some(1);
+        config.hidden_size = 128;
+
+        let auto_cfg = calculate_cache_config(
+            1, // 1 MB
+            0,
+            16,
+            &config,
+            candle::DType::BF16,
+            1,
+            KvCacheDtype::Auto,
+        );
+        // Auto (BF16, head_dim=128): 512 B/token-head-layer * 16 = 8192 B/block => 1048576 / 8192 = 128 blocks
+        assert_eq!(auto_cfg.num_gpu_blocks, Some(128));
+
+        let turbo8_cfg = calculate_cache_config(
+            1, // 1 MB
+            0,
+            16,
+            &config,
+            candle::DType::BF16,
+            1,
+            KvCacheDtype::Turbo8,
+        );
+        if cfg!(feature = "cuda") || cfg!(feature = "metal") {
+            // Turbo8 (FP8 std K/V + 4-bit V TQ): (256 + 68) = 324 B/token-head-layer * 16 = 5184 B/block => 1048576 / 5184 = 202 blocks
+            assert_eq!(turbo8_cfg.num_gpu_blocks, Some(202));
+        } else {
+            // Without cuda/metal features, Turbo8 falls back to Auto
+            assert_eq!(turbo8_cfg.num_gpu_blocks, Some(128));
+        }
     }
 }
