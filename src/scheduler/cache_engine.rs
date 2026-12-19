@@ -645,3 +645,69 @@ impl CacheEngine {
         );
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn tensor_bytes(t: &Tensor) -> usize {
+        t.elem_count() * t.dtype().size_in_bytes()
+    }
+
+    #[test]
+    fn test_turbo8_budget_matches_allocated_bytes() -> Result<()> {
+        let mut config = Config::default();
+        config.num_hidden_layers = 2;
+        config.num_attention_heads = 4;
+        config.num_key_value_heads = Some(2);
+        config.hidden_size = 512; // head_dim = 128
+
+        let cache_config = crate::calculate_cache_config(
+            1, // 1 MB
+            0,
+            16,
+            &config,
+            DType::BF16,
+            1,
+            KvCacheDtype::Turbo8,
+        );
+
+        let num_blocks = cache_config.num_gpu_blocks.unwrap();
+        let mut tq_cache_config = cache_config.clone();
+        tq_cache_config.kvcache_dtype = KvCacheDtype::Turbo8;
+
+        let kv_layers =
+            CacheEngine::allocate_kv_cache(&config, &tq_cache_config, DType::U8, &Device::Cpu, 1)?;
+        let tq_layers = CacheEngine::allocate_turboquant_layers(
+            &config,
+            &tq_cache_config,
+            num_blocks,
+            &Device::Cpu,
+            1,
+        )?;
+
+        let mut allocated_bytes = 0usize;
+        for (k, v) in &kv_layers {
+            allocated_bytes += tensor_bytes(k) + tensor_bytes(v);
+        }
+        for tq in &tq_layers {
+            allocated_bytes += tensor_bytes(&tq.v_absmax) + tensor_bytes(&tq.v_quant);
+            assert!(tq.k_absmax.is_none());
+            assert!(tq.k_quant.is_none());
+        }
+
+        // Per-block for 2 layers, 2 kv_heads, head_dim=128, block_size=16:
+        // base (U8 K+V): 1 * 16 * 2 * 128 * 2 * 2 = 16384 B
+        // tq (F32 v_absmax + U8 v_quant): (16 * 2 * 4 + 16 * 2 * 64) * 2 = 4352 B
+        // total per block = 20736 B
+        let expected_per_block = 20736;
+        assert_eq!(allocated_bytes, num_blocks * expected_per_block);
+
+        if cfg!(feature = "cuda") || cfg!(feature = "metal") {
+            assert_eq!(num_blocks, (1024 * 1024) / expected_per_block);
+            assert!(allocated_bytes <= 1024 * 1024);
+        }
+
+        Ok(())
+    }
+}
